@@ -1,108 +1,65 @@
 # SurfaceGuard AI: Industrial Surface Anomaly Segmentation
 
-**Course:** BSDA2001P | Introduction to DL and GenAI Project
-**Status:** In Progress
+A deep learning project for detecting, classifying, and precisely segmenting industrial surface defects using computer vision.
 
 ## Overview
 
-SurfaceGuard AI is a deep learning project focused on industrial surface inspection using computer vision. The objective is to detect surface anomalies, identify their categories, and segment their exact locations at the pixel level.
+SurfaceGuard AI aims to develop an automated visual inspection system that identifies surface anomalies in industrial images and localizes them at the pixel level.
 
-The project explores segmentation architectures, training strategies, and evaluation techniques to develop a reliable anomaly inspection system.
+Unlike conventional image classification, which predicts whether an image contains a defect, this project focuses on **pixel-level segmentation across four anomaly categories**, enabling precise localization of defective regions.
 
 ## Objectives
 
-* Explore and analyse the industrial inspection dataset.
-* Implement and evaluate baseline segmentation models.
-* Experiment with CNN-based architectures and transfer learning.
-* Investigate loss functions, data augmentation, and optimization strategies.
-* Analyse segmentation performance and false-positive predictions.
-* Develop an inference pipeline and generate valid Kaggle submissions.
-* Maintain reproducible experiments and milestone-wise documentation.
+* Detect and localize surface anomalies in industrial images.
+* Generate pixel-level segmentation masks for four defect categories.
+* Minimize false-positive predictions on defect-free regions.
+* Explore and compare deep learning segmentation architectures.
+* Investigate training strategies, loss functions, and data augmentation.
+* Develop a reliable inference pipeline for unseen images.
 
 ## Evaluation
 
-The competition uses a weighted metric comprising:
+The competition uses a weighted evaluation metric:
 
-| Metric                    | Weight |
+| Component                 | Weight |
 | ------------------------- | -----: |
 | Foreground Dice Score     |    70% |
 | False Positive Score      |    20% |
 | Empty Prediction Accuracy |    10% |
 
-The model must predict segmentation masks for four anomaly categories. Predictions are encoded using Run Length Encoding (RLE) and submitted in the prescribed CSV format.
+The final score ranges from 0 to 1, with higher scores indicating better performance.
 
-## Repository Structure
+Predictions must include one mask for every image-category combination. Segmentation masks are submitted using Run Length Encoding (RLE).
 
-```text
-dl-genai-project/
-├── notebooks/      # Experimentation and milestone notebooks
-├── src/            # Training, inference, and utility scripts
-├── reports/        # Milestone and final reports
-├── models/         # Model-related files, if required
-├── requirements.txt
-├── .gitignore
-└── README.md
-```
+## Methodology
 
-The structure will evolve as the project progresses. Large datasets and model checkpoints will be managed separately where appropriate.
+The project will follow an iterative experimental approach:
 
-## Tools and Technologies
+1. **Data Analysis:** Explore image characteristics, annotation distributions, and defect patterns.
+2. **Baseline Development:** Establish an initial segmentation model and validation benchmark.
+3. **Model Development:** Investigate CNN-based segmentation architectures and transfer learning.
+4. **Experimentation:** Evaluate loss functions, augmentation strategies, and optimization techniques.
+5. **Error Analysis:** Investigate missed defects, false positives, and performance across categories.
+6. **Inference:** Generate segmentation masks and prepare the final competition submission.
 
-* Python
-* PyTorch
-* NumPy, Pandas, Matplotlib
-* OpenCV and Pillow
-* Kaggle
-* Weights & Biases (W&B)
-* Git and GitHub
-* Hugging Face
+Model choices and subsequent improvements will be guided by experimental results.
 
-## Milestones
+## Technology Stack
 
-Milestones will follow the course requirements.
+* **Language:** Python
+* **Deep Learning:** PyTorch
+* **Data Processing:** NumPy, Pandas, OpenCV, Pillow
+* **Visualization:** Matplotlib
+* **Experiment Tracking:** Weights & Biases
+* **Model and Artifact Hosting:** Hugging Face
+* **Competition Platform:** Kaggle
 
-| Milestone | Focus                                        | Status  |
-| --------- | -------------------------------------------- | ------- |
-| 1         | Dataset exploration and baseline preparation | Planned |
-| 2         | Baseline model and validation                | Planned |
-| 3         | Model improvements and experiments           | Planned |
-| 4         | Error analysis and inference optimization    | Planned |
-| 5         | Final evaluation and reporting               | Planned |
+## Project Status
 
-## Git Workflow
+Currently in the initial setup and dataset exploration phase. Model development and experiments will be documented as the project progresses.
 
-This repository follows the mandatory branching guidelines for BSDA2001P.
+## Goal
 
-* **`main`:** Contains the latest stable version of the project.
-* **`milestone-1`, `milestone-2`, etc.:** Used for milestone-specific development.
+Build a reliable industrial anomaly segmentation system while developing a deeper understanding of deep learning architectures, optimization, and experimental evaluation.
 
-Example workflow:
-
-```bash
-git checkout main
-git pull origin main
-git checkout -b milestone-1
-
-# Work on the milestone
-git add .
-git commit -m "Milestone 1: Dataset exploration"
-
-git push -u origin milestone-1
-```
-
-After completing a milestone, merge its branch into `main` and push the updated branch.
-
-**Important:** Never develop milestone work directly on `main` or delete milestone branches after merging.
-
-## Current Progress
-
-* [ ] GitHub repository setup
-* [ ] Kaggle dummy submission
-* [ ] W&B experiment tracking setup
-* [ ] Hugging Face account setup
-* [ ] Dataset exploration and validation
-* [ ] Baseline segmentation model
-
-## Academic Approach
-
-The project emphasizes understanding the underlying concepts, conducting controlled experiments, analysing model behaviour, and maintaining reproducible implementations rather than relying solely on leaderboard performance.
+---
