@@ -1,0 +1,73 @@
+dataset/
+*.csvf
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.bmp
+submission.csv
+
+# ==============================
+# Python environments
+# ==============================
+.venv/
+venv/
+env/
+ENV/
+
+# ==============================
+# Python cache
+# ==============================
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# ==============================
+# Jupyter
+# ==============================
+.ipynb_checkpoints/
+
+# ==============================
+# Model checkpoints and weights
+# ==============================
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.keras
+*.onnx
+*.safetensors
+
+# ==============================
+# Experiment tracking and logs
+# ==============================
+wandb/
+logs/
+outputs/
+runs/
+mlruns/
+
+# ==============================
+# Temporary files
+# ==============================
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+
+# ==============================
+# Secrets and environment variables
+# ==============================
+.env
+.env.*
+!.env.example
+
+# ==============================
+# IDE settings
+# ==============================
+.idea/
+.vscode/
