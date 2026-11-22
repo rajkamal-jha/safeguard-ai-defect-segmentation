@@ -14,30 +14,126 @@ def fit(
     optimizer,
     metric,
     num_epochs=50,
-    patience=10,
+    patience=24,
     stop_loss=None,
     scheduler=None,
+    scheduler_type="none",
     device="cuda",
     use_amp=True,
     min_delta=1e-4,
     checkpoint_path="checkpoints/best_model.pth",
     history_path=None,
-    latest_checkpoint_path=None
+    latest_checkpoint_path=None,
+    selection_metric="competition_score",
+    monitor="loss",
 ):
+    """
+    Train a segmentation model with a selectable, externally-created scheduler.
+
+    Parameters
+    ----------
+    scheduler:
+        Scheduler instance created by the caller. Pass None when scheduler_type
+        is "none".
+    scheduler_type:
+        One of:
+          - "none": no scheduler
+          - "step": call scheduler.step() once per epoch
+          - "reduce_on_plateau": call scheduler.step(val_loss)
+          - "rollback": call scheduler.step(
+                competition_score, model, optimizer, scaler=scaler
+            )
+          - "warmup_cosine": call scheduler.step() after EVERY batch
+                (build it with make_warmup_cosine_scheduler below)
+    selection_metric:
+        Key of metric.compute() used to pick the best checkpoint.
+        v2: "score_macro_binary" (the reading that matched Kaggle).
+    monitor:
+        "loss"  -> early stopping watches validation loss (v1 behaviour)
+        "score" -> early stopping watches selection_metric
+
+    A rollback does not reset the early-stopping counter.
+
+    The best inference checkpoint is saved before the scheduler is stepped.
+    This ensures a rollback cannot cause an older restored model to be saved
+    with the current epoch's validation metrics.
+    """
+
+    valid_scheduler_types = {
+        "none",
+        "step",
+        "reduce_on_plateau",
+        "rollback",
+        "warmup_cosine",
+    }
+
+    if scheduler_type not in valid_scheduler_types:
+        raise ValueError(
+            f"Invalid scheduler_type={scheduler_type!r}. "
+            f"Choose from {sorted(valid_scheduler_types)}."
+        )
+
+    if scheduler_type == "none" and scheduler is not None:
+        raise ValueError(
+            "scheduler_type='none' requires scheduler=None."
+        )
+
+    if scheduler_type != "none" and scheduler is None:
+        raise ValueError(
+            f"scheduler_type={scheduler_type!r} requires a scheduler instance."
+        )
+
+    if scheduler_type == "reduce_on_plateau" and not isinstance(
+        scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
+    ):
+        raise TypeError(
+            "scheduler_type='reduce_on_plateau' requires "
+            "torch.optim.lr_scheduler.ReduceLROnPlateau."
+        )
+
+    if scheduler_type == "step" and not isinstance(
+        scheduler, torch.optim.lr_scheduler.StepLR
+    ):
+        raise TypeError(
+            "scheduler_type='step' requires torch.optim.lr_scheduler.StepLR."
+        )
+
+    if monitor not in {"loss", "score"}:
+        raise ValueError("monitor must be 'loss' or 'score'.")
+
+    component_names = list(getattr(
+        criterion,
+        "component_names",
+        ("bce", "dice", "empty_fp", "empty_max"),
+    ))
+
+    if num_epochs < 1:
+        raise ValueError("num_epochs must be at least 1.")
+
+    if patience < 1:
+        raise ValueError("patience must be at least 1.")
+
+    if len(train_loader) == 0:
+        raise ValueError("train_loader is empty.")
+
+    if len(val_loader) == 0:
+        raise ValueError("val_loader is empty.")
+
     device = torch.device(device)
     model.to(device)
 
-    amp_enabled = use_amp and device.type == "cuda"
+    amp_enabled = bool(use_amp and device.type == "cuda")
 
     scaler = torch.amp.GradScaler(
         device.type,
-        enabled=amp_enabled
+        enabled=amp_enabled,
     )
 
     history = []
 
     best_score = float("-inf")
     best_val_loss = float("inf")
+    best_monitor = float("-inf") if monitor == "score" else float("inf")
     patience_counter = 0
     best_epoch = 0
 
@@ -45,17 +141,22 @@ def fit(
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     if history_path is None:
-        history_path = checkpoint_path.with_name(f"{checkpoint_path.stem}_history.csv")
+        history_path = checkpoint_path.with_name(
+            f"{checkpoint_path.stem}_history.csv"
+        )
     else:
         history_path = Path(history_path)
 
-    if latest_checkpoint_path is None:
-        latest_checkpoint_path = checkpoint_path.with_name(f"{checkpoint_path.stem}_latest.pth")
-    else:
-        latest_checkpoint_path = Path(latest_checkpoint_path)
-
     history_path.parent.mkdir(parents=True, exist_ok=True)
-    latest_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Optional recovery checkpoint. This is separate from the inference-ready
+    # best checkpoint and can contain optimizer/scheduler/scaler state.
+    if latest_checkpoint_path is not None:
+        latest_checkpoint_path = Path(latest_checkpoint_path)
+        latest_checkpoint_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
     def atomic_save(payload, path):
         temp_path = path.with_suffix(path.suffix + ".tmp")
@@ -65,15 +166,28 @@ def fit(
     def save_history_csv(rows, path):
         if not rows:
             return
+
         temp_path = path.with_suffix(path.suffix + ".tmp")
+
         with open(temp_path, "w", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=list(rows[0].keys()))
+            writer = csv.DictWriter(
+                file,
+                fieldnames=list(rows[0].keys()),
+            )
             writer.writeheader()
             writer.writerows(rows)
+
         temp_path.replace(path)
 
-    for epoch in range(1, num_epochs + 1):
+    def get_model_state_cpu():
+        # Clone tensors so later optimizer updates cannot mutate the snapshot.
+        base_model = model.module if hasattr(model, "module") else model
+        return {
+            key: value.detach().cpu().clone()
+            for key, value in base_model.state_dict().items()
+        }
 
+    for epoch in range(1, num_epochs + 1):
         epoch_start = time.time()
 
         # ==========================================
@@ -83,18 +197,12 @@ def fit(
         model.train()
 
         train_loss_sum = 0.0
-        train_components = {
-            "bce": 0.0,
-            "dice": 0.0,
-            "empty_fp": 0.0,
-            "empty_max": 0.0
-        }
+        train_components = {name: 0.0 for name in component_names}
 
         train_samples = 0
         train_start = time.time()
 
         for images, masks in train_loader:
-
             images = images.to(device, non_blocking=True)
             masks = masks.to(device, non_blocking=True)
 
@@ -105,7 +213,7 @@ def fit(
             with torch.autocast(
                 device_type=device.type,
                 dtype=torch.float16,
-                enabled=amp_enabled
+                enabled=amp_enabled,
             ):
                 logits = model(images)
                 loss, components = criterion(logits, masks)
@@ -113,6 +221,10 @@ def fit(
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
+
+            # Per-batch schedule (warmup + cosine)
+            if scheduler_type == "warmup_cosine":
+                scheduler.step()
 
             train_loss_sum += loss.item() * batch_size
 
@@ -138,20 +250,13 @@ def fit(
         metric.reset()
 
         val_loss_sum = 0.0
-        val_components = {
-            "bce": 0.0,
-            "dice": 0.0,
-            "empty_fp": 0.0,
-            "empty_max": 0.0
-        }
+        val_components = {name: 0.0 for name in component_names}
 
         val_samples = 0
         val_start = time.time()
 
         with torch.no_grad():
-
             for images, masks in val_loader:
-
                 images = images.to(device, non_blocking=True)
                 masks = masks.to(device, non_blocking=True)
 
@@ -160,7 +265,7 @@ def fit(
                 with torch.autocast(
                     device_type=device.type,
                     dtype=torch.float16,
-                    enabled=amp_enabled
+                    enabled=amp_enabled,
                 ):
                     logits = model(images)
                     loss, components = criterion(logits, masks)
@@ -174,7 +279,6 @@ def fit(
 
                 val_samples += batch_size
 
-                # Accumulate competition metric
                 metric.update(logits, masks)
 
         val_loss = val_loss_sum / val_samples
@@ -189,9 +293,8 @@ def fit(
         # ==========================================
 
         results = metric.compute()
-
-        competition_score = results["competition_score"]
-
+        competition_score = float(results["competition_score"])
+        selection_value = float(results[selection_metric])
         per_class = results["per_class"]
 
         valid_dice = [
@@ -202,62 +305,78 @@ def fit(
 
         macro_dice = (
             sum(valid_dice) / len(valid_dice)
-            if valid_dice else float("nan")
+            if valid_dice
+            else float("nan")
         )
 
         # ==========================================
-        # 4. LEARNING RATE SCHEDULER
+        # 4. BEST CHECKPOINT
         # ==========================================
 
-        if scheduler is not None:
-
-            if isinstance(
-                scheduler,
-                torch.optim.lr_scheduler.ReduceLROnPlateau
-            ):
-                scheduler.step(val_loss)
-
-            else:
-                scheduler.step()
-
-        current_lr = optimizer.param_groups[0]["lr"]
-
-        # ==========================================
-        # 5. BEST CHECKPOINT
-        # ==========================================
-
-        is_best = competition_score > best_score
+        # Save the exact model that produced this epoch's metrics BEFORE
+        # allowing a rollback scheduler to restore an earlier model.
+        is_best = selection_value > best_score
 
         if is_best:
-
-            best_score = competition_score
+            best_score = selection_value
             best_epoch = epoch
 
             atomic_save(
                 {
                     "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
-                    "scaler_state_dict": scaler.state_dict(),
+                    "model_state_dict": get_model_state_cpu(),
                     "val_loss": val_loss,
                     "competition_score": competition_score,
-                    "metrics": results
+                    "selection_metric": selection_metric,
+                    "selection_value": selection_value,
+                    "metrics": results,
                 },
-                checkpoint_path
+                checkpoint_path,
             )
 
         # ==========================================
-        # 6. EARLY STOPPING
+        # 5. EARLY STOPPING
         # ==========================================
 
-        if val_loss < best_val_loss - min_delta:
+        best_val_loss = min(best_val_loss, val_loss)
 
-            best_val_loss = val_loss
+        if monitor == "score":
+            improved = selection_value > best_monitor + min_delta
+            monitor_value = selection_value
+        else:
+            improved = val_loss < best_monitor - min_delta
+            monitor_value = val_loss
+
+        if improved:
+            best_monitor = monitor_value
             patience_counter = 0
-
         else:
             patience_counter += 1
+
+        # ==========================================
+        # 6. LEARNING RATE SCHEDULER
+        # ==========================================
+
+        rollback_triggered = False
+
+        if scheduler_type == "rollback":
+            rollback_triggered = bool(
+                scheduler.step(
+                    selection_value,
+                    model,
+                    optimizer,
+                    scaler=scaler,
+                )
+            )
+
+        elif scheduler_type == "reduce_on_plateau":
+            scheduler.step(selection_value if monitor == "score" else val_loss)
+            
+        elif scheduler_type == "step":
+            scheduler.step()
+
+        current_lr = optimizer.param_groups[0]["lr"]
+        decoder_lr = optimizer.param_groups[-1]["lr"]
 
         # ==========================================
         # 7. EPOCH REPORT
@@ -274,54 +393,66 @@ def fit(
             f"Val Loss: {val_loss:.5f}"
         )
 
-        print(
-            f"Train Components: "
-            f"BCE={train_components['bce']:.4f}, "
-            f"Dice={train_components['dice']:.4f}, "
-            f"Empty-FP={train_components['empty_fp']:.4f}, "
-            f"Empty-Max={train_components['empty_max']:.4f}"
-        )
-
-        print(
-            f"Val Components:   "
-            f"BCE={val_components['bce']:.4f}, "
-            f"Dice={val_components['dice']:.4f}, "
-            f"Empty-FP={val_components['empty_fp']:.4f}, "
-            f"Empty-Max={val_components['empty_max']:.4f}"
-        )
+        print("Train Components: " + ", ".join(
+            f"{name}={value:.4f}" for name, value in train_components.items()
+        ))
+        print("Val Components:   " + ", ".join(
+            f"{name}={value:.4f}" for name, value in val_components.items()
+        ))
 
         print("-" * 75)
 
         print(
-            f"Competition Score: {competition_score:.5f} | "
-            f"Foreground Dice: {results['foreground_dice']:.5f} | "
-            f"Macro Dice: {macro_dice:.5f}"
+            f"Macro-binary (Kaggle): {results['score_macro_binary']:.5f} | "
+            f"Dice macro: {results['dice_macro']:.4f} | "
+            f"EA macro: {results['empty_accuracy_macro']:.4f}"
         )
 
         print(
-            f"False Positive Score: "
-            f"{results['false_positive_score']:.5f} | "
-            f"Empty Accuracy: {results['empty_accuracy']:.5f}"
+            f"Other readings | micro_area {competition_score:.5f} | "
+            f"micro_binary {results['score_micro_binary']:.5f} | "
+            f"macro_area {results['score_macro_area']:.5f}"
         )
 
         print("-" * 75)
         print("Per-class performance:")
 
         for name, values in per_class.items():
-
             print(
                 f"{name:12s} | "
                 f"Dice: {values['foreground_dice']:.4f} | "
-                f"FP: {values['false_positive_score']:.4f} | "
-                f"Empty Acc: {values['empty_accuracy']:.4f}"
+                f"Empty Acc: {values['empty_accuracy']:.4f} | "
+                f"Area ratio: {values['area_ratio']:.2f}"
             )
 
         print("-" * 75)
 
         print(
-            f"LR: {current_lr:.2e} | "
-            f"Best Score: {best_score:.5f} (Epoch {best_epoch})"
+            f"LR encoder/decoder: {current_lr:.2e} / {decoder_lr:.2e} | "
+            f"Best {selection_metric}: {best_score:.5f} (Epoch {best_epoch})"
         )
+
+        if scheduler_type == "rollback":
+            print(
+                f"Rollback Scheduler: "
+                f"{scheduler.rollback_count}/{scheduler.max_rollbacks} used | "
+                f"Bad epochs: {scheduler.bad_epochs}/{scheduler.patience}"
+                f"{' | ROLLBACK APPLIED' if rollback_triggered else ''}"
+            )
+        elif scheduler_type == "reduce_on_plateau":
+            print(
+                f"Scheduler: ReduceLROnPlateau | "
+                f"Bad epochs: {scheduler.num_bad_epochs}"
+            )
+        elif scheduler_type == "step":
+            print(
+                f"Scheduler: StepLR | "
+                f"Step count: {scheduler.last_epoch}"
+            )
+        elif scheduler_type == "warmup_cosine":
+            print("Scheduler: warmup + cosine (per batch)")
+        else:
+            print("Scheduler: Disabled")
 
         print(
             f"Early Stopping: {patience_counter}/{patience} | "
@@ -342,84 +473,139 @@ def fit(
             "epoch": epoch,
             "train_loss": train_loss,
             "val_loss": val_loss,
-            "train_bce": train_components["bce"],
-            "train_dice": train_components["dice"],
-            "train_empty_fp": train_components["empty_fp"],
-            "train_empty_max": train_components["empty_max"],
-            
-            "val_bce": val_components["bce"],
-            "val_dice": val_components["dice"],
-            "val_empty_fp": val_components["empty_fp"],
-            "val_empty_max": val_components["empty_max"],
+            **{f"train_{k}": v for k, v in train_components.items()},
+            **{f"val_{k}": v for k, v in val_components.items()},
+            "score_macro_binary": results["score_macro_binary"],
+            "dice_macro": results["dice_macro"],
+            "empty_accuracy_macro": results["empty_accuracy_macro"],
+            "score_micro_binary": results["score_micro_binary"],
+            "score_macro_area": results["score_macro_area"],
             "competition_score": competition_score,
             "foreground_dice": results["foreground_dice"],
             "macro_dice": macro_dice,
             "false_positive_score": results["false_positive_score"],
             "empty_accuracy": results["empty_accuracy"],
             "learning_rate": current_lr,
+            "decoder_learning_rate": decoder_lr,
             "train_time": train_time,
             "val_time": val_time,
             "epoch_time": epoch_time,
             "best_score_so_far": best_score,
             "best_epoch_so_far": best_epoch,
-            "early_stopping_counter": patience_counter
+            "early_stopping_counter": patience_counter,
+            "rollback_triggered": rollback_triggered,
+            "rollback_count": (
+                scheduler.rollback_count
+                if scheduler_type == "rollback"
+                else 0
+            ),
         }
 
         for class_name, values in per_class.items():
-            epoch_record[f"{class_name}_foreground_dice"] = values["foreground_dice"]
-            epoch_record[f"{class_name}_false_positive_score"] = values["false_positive_score"]
-            epoch_record[f"{class_name}_empty_accuracy"] = values["empty_accuracy"]
+            epoch_record[
+                f"{class_name}_foreground_dice"
+            ] = values["foreground_dice"]
+            epoch_record[
+                f"{class_name}_false_positive_score"
+            ] = values["false_positive_score"]
+            epoch_record[
+                f"{class_name}_empty_accuracy"
+            ] = values["empty_accuracy"]
+            epoch_record[
+                f"{class_name}_area_ratio"
+            ] = values["area_ratio"]
 
         history.append(epoch_record)
         save_history_csv(history, history_path)
 
-        # Latest completed epoch: recovery snapshot, separate from best model.
-        atomic_save(
-            {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
-                "scaler_state_dict": scaler.state_dict(),
-                "best_score": best_score,
-                "best_epoch": best_epoch,
-                "best_val_loss": best_val_loss,
-                "patience_counter": patience_counter,
-                "history": history,
-                "metrics": results
-            },
-            latest_checkpoint_path
-        )
+        # Optional recovery snapshot, separate from the best inference model.
+        if latest_checkpoint_path is not None:
+            scheduler_state = (
+                scheduler.state_dict()
+                if scheduler is not None
+                and hasattr(scheduler, "state_dict")
+                else None
+            )
 
-        # Stop if validation loss reaches the target
+            atomic_save(
+                {
+                    "epoch": epoch,
+                    "model_state_dict": get_model_state_cpu(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler_state,
+                    "scaler_state_dict": scaler.state_dict(),
+                    "best_score": best_score,
+                    "best_epoch": best_epoch,
+                    "best_val_loss": best_val_loss,
+                    "patience_counter": patience_counter,
+                    "history": history,
+                    "metrics": results,
+                },
+                latest_checkpoint_path,
+            )
+
+        # ==========================================
+        # 9. STOPPING CONDITIONS
+        # ==========================================
+
         if stop_loss is not None and val_loss <= stop_loss:
             print(
-                f"\nStopping: validation loss reached "
-                f"target ({val_loss:.5f} <= {stop_loss:.5f})."
+                f"\nStopping: validation loss reached target "
+                f"({val_loss:.5f} <= {stop_loss:.5f})."
             )
             break
 
-        # Stop if validation loss stops improving
         if patience_counter >= patience:
+            watched = selection_metric if monitor == "score" else "validation loss"
             print(
-                f"\nEarly stopping: validation loss did not "
+                f"\nEarly stopping: {watched} did not "
                 f"improve for {patience} epochs."
             )
             break
 
-    # ==============================================
+    # ==========================================
     # FINAL SUMMARY
-    # ==============================================
+    # ==========================================
 
     print("\n" + "=" * 75)
     print("TRAINING COMPLETED")
     print("=" * 75)
 
     print(f"Best Epoch: {best_epoch}")
-    print(f"Best Competition Score: {best_score:.5f}")
+    print(f"Best {selection_metric}: {best_score:.5f}")
     print(f"Best Validation Loss: {best_val_loss:.5f}")
     print(f"Best checkpoint: {checkpoint_path}")
-    print(f"Latest checkpoint: {latest_checkpoint_path}")
     print(f"History CSV: {history_path}")
 
+    if latest_checkpoint_path is not None:
+        print(f"Latest checkpoint: {latest_checkpoint_path}")
+
     return history
+
+
+def make_warmup_cosine_scheduler(
+    optimizer,
+    steps_per_epoch,
+    num_epochs,
+    warmup_epochs=1,
+    min_lr_ratio=0.01,
+):
+    """
+    Linear warmup from ~0 to each group's base LR over `warmup_epochs`, then
+    cosine decay to base LR * min_lr_ratio at the end of `num_epochs`.
+    Every parameter group follows the same curve, so the encoder/decoder LR
+    ratio stays fixed. Call scheduler.step() once per batch.
+    """
+    total_steps = steps_per_epoch * num_epochs
+    warmup_steps = max(1, steps_per_epoch * warmup_epochs)
+
+    def lr_factor(step):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        progress = min(progress, 1.0)
+        return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (
+            1.0 + math.cos(math.pi * progress)
+        )
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_factor)

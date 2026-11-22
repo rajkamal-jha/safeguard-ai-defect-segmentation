@@ -4,11 +4,16 @@ import torch
 
 class CompetitionMetric:
     """
-    Official SurfaceGuard competition metric.
+    SurfaceGuard metric, every reading of the Kaggle description.
 
-    Score = 0.70 * ForegroundDice
-          + 0.20 * FalsePositiveScore
-          + 0.10 * EmptyAccuracy
+    score_macro_binary  = 0.7 * mean_c(Dice_c) + 0.3 * mean_c(EA_c)
+                          -> matched Kaggle (0.712 val vs 0.705 public); use this
+                             to select checkpoints.
+    competition_score   = 0.7 * Dice_micro + 0.2 * FP_area + 0.1 * EA_micro
+                          (original reading, kept for comparison with old runs)
+
+    Also reports, per class, predicted area / true area on positive pairs:
+    > 1 means masks are too fat, < 1 too thin.
 
     Evaluation is performed per image-class pair.
     """
@@ -47,6 +52,14 @@ class CompetitionMetric:
         )
         self.empty_count = torch.zeros(
             self.num_classes, dtype=torch.long
+        )
+
+        # Area ratio on positive pairs
+        self.pos_pred_pixels = torch.zeros(
+            self.num_classes, dtype=torch.float64
+        )
+        self.pos_target_pixels = torch.zeros(
+            self.num_classes, dtype=torch.float64
         )
 
     @torch.no_grad()
@@ -108,6 +121,15 @@ class CompetitionMetric:
             correctly_empty & empty
         ).sum(dim=0).cpu()
 
+        # Predicted vs true area on positive pairs
+        self.pos_pred_pixels += (
+            pred_pixels * positive
+        ).sum(dim=0).cpu().double()
+
+        self.pos_target_pixels += (
+            target_pixels * positive
+        ).sum(dim=0).cpu().double()
+
     def compute(self):
         """
         Calculate official competition score and
@@ -144,6 +166,31 @@ class CompetitionMetric:
             + 0.10 * empty_accuracy
         )
 
+        # Macro averages (each class counts 25%)
+        def macro(values):
+            values = [v for v in values if v == v]       # drop NaN
+            return sum(values) / len(values) if values else float("nan")
+
+        dice_c, ea_c, fpa_c = [], [], []
+        for i in range(self.num_classes):
+            pos = self.fg_count[i].item()
+            emp = self.empty_count[i].item()
+            dice_c.append(self.fg_dice_sum[i].item() / pos if pos else float("nan"))
+            ea_c.append(self.empty_correct[i].item() / emp if emp else float("nan"))
+            fpa_c.append(
+                1.0 - self.fp_fraction_sum[i].item() / emp if emp else float("nan")
+            )
+
+        dice_macro = macro(dice_c)
+        ea_macro = macro(ea_c)
+        fp_area_macro = macro(fpa_c)
+
+        score_micro_binary = 0.70 * foreground_dice + 0.30 * empty_accuracy
+        score_macro_area = (
+            0.70 * dice_macro + 0.20 * fp_area_macro + 0.10 * ea_macro
+        )
+        score_macro_binary = 0.70 * dice_macro + 0.30 * ea_macro
+
         # Per-class diagnostics
         per_class = {}
 
@@ -172,16 +219,29 @@ class CompetitionMetric:
                 else float("nan")
             )
 
+            target_area = self.pos_target_pixels[i].item()
+            area_ratio = (
+                self.pos_pred_pixels[i].item() / target_area
+                if target_area > 0 else float("nan")
+            )
+
             per_class[name] = {
                 "foreground_dice": fg,
                 "false_positive_score": fp,
                 "empty_accuracy": ea,
+                "area_ratio": area_ratio,
                 "positive_pairs": self.fg_count[i].item(),
                 "empty_pairs": self.empty_count[i].item()
             }
 
         return {
             "competition_score": competition_score,
+            "score_micro_area": competition_score,
+            "score_micro_binary": score_micro_binary,
+            "score_macro_area": score_macro_area,
+            "score_macro_binary": score_macro_binary,
+            "dice_macro": dice_macro,
+            "empty_accuracy_macro": ea_macro,
             "foreground_dice": foreground_dice,
             "false_positive_score": false_positive_score,
             "empty_accuracy": empty_accuracy,

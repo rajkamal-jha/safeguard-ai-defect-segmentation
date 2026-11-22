@@ -1,6 +1,24 @@
 
+import cv2
 import numpy as np
 import pandas as pd
+
+
+def remove_small_components(binary_mask, min_area):
+    """Remove 8-connected components smaller than min_area pixels."""
+    binary_mask = np.ascontiguousarray(binary_mask, dtype=np.uint8)
+
+    if min_area <= 0 or not binary_mask.any():
+        return binary_mask
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary_mask, connectivity=8
+    )
+
+    keep = np.zeros(num_labels, dtype=np.uint8)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
+
+    return keep[labels]
 
 
 def encode_rle(mask):
@@ -21,11 +39,16 @@ def create_submission(
     probabilities,
     image_ids,
     sample_submission,
-    thresholds=0.5
+    thresholds=0.5,
+    min_areas=0
 ):
     """
     Convert model probabilities into the required
     competition submission format.
+
+    thresholds: one value or four per-class values
+    min_areas:  one value or four per-class values; connected
+                components smaller than this are removed
     """
 
     class_names = [
@@ -38,6 +61,12 @@ def create_submission(
     if isinstance(thresholds, (int, float)):
         thresholds = [thresholds] * len(class_names)
 
+    if isinstance(min_areas, (int, float)):
+        min_areas = [int(min_areas)] * len(class_names)
+
+    if len(thresholds) != len(class_names) or len(min_areas) != len(class_names):
+        raise ValueError("Provide one value or exactly four per-class values.")
+
     predictions = {}
 
     for index, image_id in enumerate(image_ids):
@@ -45,9 +74,11 @@ def create_submission(
         for class_idx, class_name in enumerate(class_names):
 
             mask = (
-                probabilities[index, class_idx].numpy()
+                np.asarray(probabilities[index, class_idx])
                 >= thresholds[class_idx]
             ).astype(np.uint8)
+
+            mask = remove_small_components(mask, min_areas[class_idx])
 
             predictions[(image_id, class_name)] = encode_rle(mask)
 

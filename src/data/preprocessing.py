@@ -6,10 +6,10 @@ import pandas as pd
 def decode_rle(rle, height=128, width=800):
     mask = np.zeros(height * width, dtype=np.uint8)
 
-    if pd.isna(rle):
+    if pd.isna(rle) or not str(rle).strip():
         return mask.reshape(height, width, order="F")
 
-    values = np.fromstring(rle, sep=" ", dtype=np.int64)
+    values = np.array(str(rle).split(), dtype=np.int64)
 
     starts = values[0::2] - 1
     lengths = values[1::2]
