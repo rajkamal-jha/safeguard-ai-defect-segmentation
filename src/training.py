@@ -5,6 +5,8 @@ from pathlib import Path
 
 import torch
 
+from src.nan_guard import NaNGuard
+
 
 def fit(
     model,
@@ -26,6 +28,11 @@ def fit(
     latest_checkpoint_path=None,
     selection_metric="competition_score",
     monitor="loss",
+    amp_dtype=torch.float16,
+    grad_clip=None,
+    rollback_start_epoch=0,
+    nan_patience=5,
+    nan_max_recoveries=2,
 ):
     """
     Train a segmentation model with a selectable, externally-created scheduler.
@@ -51,6 +58,20 @@ def fit(
     monitor:
         "loss"  -> early stopping watches validation loss (v1 behaviour)
         "score" -> early stopping watches selection_metric
+    amp_dtype:
+        torch.float16 (default, needs GradScaler) or torch.bfloat16
+        (same range as float32, no overflow, no GradScaler). Use bfloat16 on
+        GPUs that support it (RTX 30/40, A100...); T4 needs float16.
+    grad_clip:
+        Max global gradient norm (e.g. 1.0). None disables clipping.
+    rollback_start_epoch:
+        Grace period: the rollback scheduler is not stepped until
+        epoch > rollback_start_epoch (lets slow classes appear first).
+    nan_patience, nan_max_recoveries:
+        NaNGuard settings. Non-finite batches are skipped; after
+        `nan_patience` bad batches in a row (or a broken model / non-finite
+        validation loss) the last best state is restored with LR x0.3;
+        after `nan_max_recoveries` restores the run stops.
 
     A rollback does not reset the early-stopping counter.
 
@@ -124,9 +145,30 @@ def fit(
 
     amp_enabled = bool(use_amp and device.type == "cuda")
 
+    if amp_enabled and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        print("WARNING: bfloat16 not supported on this GPU, falling back to float16.")
+        amp_dtype = torch.float16
+
+    # GradScaler is only needed for float16 (tiny range -> gradient underflow).
+    # With bfloat16 it is disabled and scale/step/update simply pass through.
     scaler = torch.amp.GradScaler(
         device.type,
-        enabled=amp_enabled,
+        enabled=amp_enabled and amp_dtype == torch.float16,
+    )
+
+    guard = NaNGuard(
+        model,
+        optimizer,
+        scaler,
+        patience=nan_patience,
+        max_recoveries=nan_max_recoveries,
+    )
+
+    print(
+        f"AMP: {'off' if not amp_enabled else str(amp_dtype).replace('torch.', '')} | "
+        f"GradScaler: {'on' if scaler.is_enabled() else 'off'} | "
+        f"Grad clip: {grad_clip} | Rollback grace: {rollback_start_epoch} epochs | "
+        f"NaNGuard: patience {nan_patience}, max recoveries {nan_max_recoveries}"
     )
 
     history = []
@@ -212,13 +254,22 @@ def fit(
 
             with torch.autocast(
                 device_type=device.type,
-                dtype=torch.float16,
+                dtype=amp_dtype,
                 enabled=amp_enabled,
             ):
                 logits = model(images)
                 loss, components = criterion(logits, masks)
 
+            # NaNGuard: skip non-finite batches; restores / stops if needed
+            if not guard.check_loss(loss):
+                continue
+
             scaler.scale(loss).backward()
+
+            if grad_clip is not None:
+                scaler.unscale_(optimizer)            # no-op when the scaler is off (bf16)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+
             scaler.step(optimizer)
             scaler.update()
 
@@ -234,6 +285,9 @@ def fit(
                 )
 
             train_samples += batch_size
+
+        if train_samples == 0:
+            raise RuntimeError("Every training batch in this epoch was non-finite.")
 
         train_loss = train_loss_sum / train_samples
 
@@ -264,7 +318,7 @@ def fit(
 
                 with torch.autocast(
                     device_type=device.type,
-                    dtype=torch.float16,
+                    dtype=amp_dtype,
                     enabled=amp_enabled,
                 ):
                     logits = model(images)
@@ -287,6 +341,16 @@ def fit(
             val_components[name] /= val_samples
 
         val_time = time.time() - val_start
+
+        # NaNGuard: a non-finite validation epoch is never used for the best
+        # checkpoint, early stopping or the scheduler. The last best state is
+        # restored instead (or the run stops after too many recoveries).
+        if not guard.check_validation(val_loss):
+            print(
+                f"\nEpoch [{epoch}/{num_epochs}] skipped: non-finite validation "
+                f"(train loss {train_loss:.5f})."
+            )
+            continue
 
         # ==========================================
         # 3. EVALUATION METRICS
@@ -334,6 +398,9 @@ def fit(
                 checkpoint_path,
             )
 
+            # NaNGuard restore point = this best state
+            guard.snapshot()
+
         # ==========================================
         # 5. EARLY STOPPING
         # ==========================================
@@ -359,7 +426,7 @@ def fit(
 
         rollback_triggered = False
 
-        if scheduler_type == "rollback":
+        if scheduler_type == "rollback" and epoch > rollback_start_epoch:
             rollback_triggered = bool(
                 scheduler.step(
                     selection_value,
@@ -432,7 +499,9 @@ def fit(
             f"Best {selection_metric}: {best_score:.5f} (Epoch {best_epoch})"
         )
 
-        if scheduler_type == "rollback":
+        if scheduler_type == "rollback" and epoch <= rollback_start_epoch:
+            print(f"Rollback Scheduler: grace period ({epoch}/{rollback_start_epoch})")
+        elif scheduler_type == "rollback":
             print(
                 f"Rollback Scheduler: "
                 f"{scheduler.rollback_count}/{scheduler.max_rollbacks} used | "
@@ -458,6 +527,12 @@ def fit(
             f"Early Stopping: {patience_counter}/{patience} | "
             f"{'Best checkpoint saved' if is_best else 'No new best checkpoint'}"
         )
+
+        if guard.skipped or guard.recoveries:
+            print(
+                f"NaNGuard: {guard.skipped} batches skipped | "
+                f"{guard.recoveries}/{guard.max_recoveries} recoveries"
+            )
 
         print(
             f"Train Time: {train_time:.1f}s | "
@@ -499,6 +574,8 @@ def fit(
                 if scheduler_type == "rollback"
                 else 0
             ),
+            "nan_skipped_batches": guard.skipped,
+            "nan_recoveries": guard.recoveries,
         }
 
         for class_name, values in per_class.items():

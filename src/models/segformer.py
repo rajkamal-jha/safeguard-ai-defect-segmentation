@@ -36,6 +36,7 @@ class SegFormerSurfaceGuard(nn.Module):
         freeze_encoder=False,
         normalize_input=True,
         fuse_norm_act=True,
+        input_scale=1.0,
     ):
         super().__init__()
 
@@ -52,6 +53,7 @@ class SegFormerSurfaceGuard(nn.Module):
 
         # 2. Input normalisation (non-persistent: not stored in checkpoints)
         self.normalize_input = bool(normalize_input)
+        self.input_scale = float(input_scale)
         self.register_buffer(
             "pixel_mean",
             torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1),
@@ -121,6 +123,10 @@ class SegFormerSurfaceGuard(nn.Module):
 
         if self.normalize_input:
             x = (x - self.pixel_mean) / self.pixel_std
+
+        if self.input_scale != 1.0:
+            x = F.interpolate(x, scale_factor=self.input_scale,
+                              mode="bilinear", align_corners=False)
 
         # 1. Extract multiscale features
         if self.freeze_encoder:
