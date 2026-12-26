@@ -8,8 +8,8 @@ The task is to find four types of defects in steel images, pixel by pixel. About
 of the images have no defect at all, and the rarest class covers only 0.018% of all
 pixels.
 
-Built for the Kaggle competition
-[Industrial Surface Defect Detection](https://www.kaggle.com/competitions/industrial-surface-defect-detection).
+Built for *SurfaceGuard AI: Industrial Surface Anomaly Segmentation*, a private Kaggle
+competition. **Final rank: 57 of 1,428 (top 4%).**
 
 **Best Kaggle score: 0.7363**, with an ensemble of two models. The final notebook,
 which trains three models in one Kaggle session, scored 0.7355.
