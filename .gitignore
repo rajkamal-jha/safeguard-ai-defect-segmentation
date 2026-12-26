@@ -1,11 +1,12 @@
 dataset/
-*.csvf
 *.jpg
 *.jpeg
 *.tif
 *.tiff
 *.bmp
 submission.csv
+submission/
+*.npy
 
 Notes/
 
@@ -80,3 +81,7 @@ Thumbs.db
 # ==============================
 .idea/
 .vscode/
+
+# Run folders kept on the laptop; their histories are combined in results/
+notebooks/ablation_rollback/
+notebooks/segformer_b4/

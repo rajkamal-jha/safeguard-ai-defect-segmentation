@@ -29,6 +29,8 @@ MODEL_SETTINGS = {
                           checkpoint="n/a (ensemble)"),
     "ens3_unet": dict(family="ensemble", members=("ens_b2x_cnx2x", "res_unet_attn"),
                       checkpoint="n/a (ensemble)"),
+    "b4_1x": {**_SEG, "model_name": "nvidia/mit-b4",
+              "checkpoint": "../segformer_b4/seg_b4_1x_rollback_s42_best.pth"},
 }
 
 

@@ -1,0 +1,13 @@
+torch
+timm
+segmentation-models-pytorch
+transformers
+albumentations
+opencv-python
+numpy
+pandas
+scikit-learn
+matplotlib
+tqdm
+torchinfo
+jupyter
